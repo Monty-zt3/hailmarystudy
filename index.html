@@ -2085,6 +2085,7 @@ let appState = {
   weeklyRoutine: JSON.parse(JSON.stringify(DEFAULT_WEEKLY_ROUTINE)),
   dateExceptions: {},
   sessionLogs: [],
+  deletedLogs: [], // Papelera: sesiones eliminadas restaurables (máx. 20)
   activeFocusTaskId: null,
   customSessionConfig: {},
   todayTopicOverrides: {},
@@ -2134,6 +2135,7 @@ function loadState() {
         weeklyRoutine: parsed.weeklyRoutine || JSON.parse(JSON.stringify(DEFAULT_WEEKLY_ROUTINE)),
         dateExceptions: parsed.dateExceptions || {},
         sessionLogs: parsed.sessionLogs || [],
+        deletedLogs: Array.isArray(parsed.deletedLogs) ? parsed.deletedLogs : [],
         customSessionConfig: parsed.customSessionConfig || {},
         todayTopicOverrides: parsed.todayTopicOverrides || {},
         missedDays: Array.isArray(parsed.missedDays) ? parsed.missedDays : [],
@@ -3088,6 +3090,52 @@ function generateUnifiedPlan(overrideParams = null) {
           : Math.round(maxMinutesToday * 0.72);
         const deferredTodaySet = new Set(dateISO === today ? (appState.deferredTasksToday?.[today] || []) : []);
         const skippedTodayPool = [];
+
+        // Mínimo diario garantizado por materia secundaria (30 min de repaso):
+        // sin esto, la materia con más bloques pendientes llena todo el calendario
+        // y la de repaso (p. ej. Analisi) nunca aparece. La materia principal ya
+        // supera el mínimo con la cola por urgencia, así que no se le añade extra.
+        const MIN_DAILY_MINS = 30;
+        const subjectsByDensity = [...urgencyMetrics].sort((a, b) => b.rawDensity - a.rawDensity);
+        subjectsByDensity.slice(1).forEach((metric, secIdx) => {
+          if (dateISO >= metric.examDate) return;
+          if (usedMinutes + MIN_DAILY_MINS > maxMinutesToday) return;
+          const subj = appState.subjects.find(x => x.id === metric.subjectId);
+          if (!subj || !subj.topics || subj.topics.length === 0) return;
+          // Si hoy ya registró >=30 min de esta materia, el mínimo ya está cumplido
+          if (dateISO === today) {
+            const loggedToday = appState.sessionLogs
+              .filter(l => l.date === today && l.subjectId === subj.id)
+              .reduce((a, l) => a + (l.actualMinutes || 0), 0);
+            if (loggedToday >= MIN_DAILY_MINS) return;
+          }
+          // Rotar por los temas ya trabajados (consolidados / en proceso) para llegar fresco;
+          // si aún no hay ninguno, rotar por todos los temas de la materia.
+          const workedTopics = subj.topics.filter(t => t.status === 'Consolidado' || t.status === 'En proceso' || (t.completedBlocks || 0) > 0);
+          const pool = workedTopics.length > 0 ? workedTopics : subj.topics;
+          const dayOffset = Math.max(0, diffDays(today, dateISO));
+          const topic = pool[(dayOffset + secIdx) % pool.length];
+          const minTask = {
+            taskId: `${topic.id}_min30_${dateISO}`,
+            subjectId: subj.id,
+            subjectName: subj.name,
+            subjectColor: subj.color,
+            topicId: topic.id,
+            topicTitle: topic.title,
+            difficulty: topic.difficulty,
+            diffWeight: topic.difficulty === 'Alta' ? 3 : (topic.difficulty === 'Media' ? 2 : 1),
+            phase: 'Fase 2: Repaso diario (mínimo 30m)',
+            technique: topic.technique,
+            notes: topic.notes,
+            targetMastery: topic.targetMastery,
+            currentMastery: topic.currentMastery,
+            urgencyScore: 0,
+            isDailyMinimum: true,
+            estMinutes: MIN_DAILY_MINS
+          };
+          if (deferredTodaySet.has(minTask.taskId)) return;
+          tryPlaceTask(minTask, true);
+        });
 
         const p1LimitMins = balancedTargetMins;
         while (p1Cursor.length > 0 && usedMinutes < p1LimitMins) {
@@ -4967,6 +5015,19 @@ function renderGlobalLogsView() {
   const logs = [...appState.sessionLogs].reverse();
   const totalMins = logs.reduce((a, l) => a + (l.actualMinutes || 0), 0);
   const pendingCount = logs.filter(l => !l.perceptionsCompleted).length;
+  const trash = Array.isArray(appState.deletedLogs) ? appState.deletedLogs : [];
+  const trashHtml = trash.length === 0 ? '' : `
+      <div style="margin-top:1rem; border:1px dashed var(--border-subtle); border-radius:8px; padding:0.75rem 0.9rem;">
+        <h4 style="margin:0 0 0.5rem;">🗑️ Papelera — sesiones eliminadas (${trash.length})</h4>
+        <div style="display:flex; flex-direction:column; gap:0.35rem;">
+          ${trash.map(d => `
+            <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap; background:var(--bg-elevated); border:1px solid var(--border-subtle); border-radius:8px; padding:0.55rem 0.8rem;">
+              <span style="flex:1; min-width:220px; font-size:0.82rem;">📅 ${d.log.date} • <strong>${d.log.subjectName}</strong> — ${d.log.topicTitle} <span class="badge badge-baja">🔥 ${d.log.actualMinutes}m foco</span></span>
+              <button class="btn-gold" style="padding:0.32rem 0.65rem; font-size:0.76rem;" onclick="restoreDeletedLog('${d.log.id}')">↩️ Deshacer / Restaurar</button>
+            </div>
+          `).join('')}
+        </div>
+      </div>`;
 
   return `
     <div class="section-panel">
@@ -4994,6 +5055,7 @@ function renderGlobalLogsView() {
           `).join('')}
         </div>
       `}
+      ${trashHtml}
     </div>
   `;
 }
@@ -5803,20 +5865,56 @@ function submitStudyLogDrawer() {
 function deleteStudyLog(logId) {
   const idx = appState.sessionLogs.findIndex(l => l.id === logId);
   if (idx < 0) return;
-  if (!confirm('¿Eliminar esta sesión registrada y devolver sus minutos/bloques al plan?')) return;
+  if (!confirm('¿Eliminar esta sesión registrada y devolver sus minutos/bloques al plan? Podrás deshacerlo desde la papelera de la bitácora.')) return;
 
   const [removed] = appState.sessionLogs.splice(idx, 1);
   const subj = appState.subjects.find(s => s.id === removed.subjectId);
   const topic = subj?.topics.find(t => t.id === removed.topicId);
+  // Guardar foto del tema ANTES de tocarlo, para poder reponer todo tal cual
+  const topicSnapshot = topic ? {
+    completedBlocks: topic.completedBlocks,
+    status: topic.status,
+    consolidatedDate: topic.consolidatedDate || null,
+    partialMinutesWorked: topic.partialMinutesWorked || 0
+  } : null;
   if (topic && topic.completedBlocks > 0) {
     topic.completedBlocks -= 1;
     topic.status = topic.completedBlocks === 0 ? 'Por empezar' : 'En proceso';
     if (topic.status !== 'Consolidado') topic.consolidatedDate = null;
   }
 
+  if (!Array.isArray(appState.deletedLogs)) appState.deletedLogs = [];
+  appState.deletedLogs.unshift({ log: removed, topicSnapshot, deletedAt: new Date().toISOString() });
+  appState.deletedLogs = appState.deletedLogs.slice(0, 20);
+
   saveState();
   renderAll();
-  showToast('🗑️ Registro eliminado. Capacidad de hoy y cronograma recalculados.');
+  showToast('🗑️ Registro eliminado. Puedes deshacerlo en la papelera de la bitácora (↩️ Restaurar).');
+}
+
+function restoreDeletedLog(logId) {
+  if (!Array.isArray(appState.deletedLogs)) appState.deletedLogs = [];
+  const idx = appState.deletedLogs.findIndex(d => d.log && d.log.id === logId);
+  if (idx < 0) return;
+  const [entry] = appState.deletedLogs.splice(idx, 1);
+  const log = entry.log;
+
+  if (!appState.sessionLogs.some(l => l.id === log.id)) {
+    appState.sessionLogs.push(log);
+    appState.sessionLogs.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  }
+  const subj = appState.subjects.find(s => s.id === log.subjectId);
+  const topic = subj?.topics.find(t => t.id === log.topicId);
+  if (topic && entry.topicSnapshot) {
+    topic.completedBlocks = entry.topicSnapshot.completedBlocks;
+    topic.status = entry.topicSnapshot.status;
+    topic.consolidatedDate = entry.topicSnapshot.consolidatedDate;
+    topic.partialMinutesWorked = entry.topicSnapshot.partialMinutesWorked;
+  }
+
+  saveState();
+  renderAll();
+  showToast(`↩️ Sesión restaurada: ${log.subjectName} (${log.actualMinutes || 0} min). Plan recalculado.`);
 }
 
 
