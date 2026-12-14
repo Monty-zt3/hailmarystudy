@@ -2791,7 +2791,7 @@ function computeMicroBreakdown(totalMinutes, mode, startMin = null, opts = {}) {
 function generateUnifiedPlan(overrideParams = null) {
   const today = getTodayISO();
   if (appState.subjects.length === 0) {
-    return { todayTasks: [], optionalTasks: [], calendarDays: [], urgencyMetrics: [], unscheduledBlocks: 0, criticalAlerts: [] };
+    return { todayTasks: [], optionalTasks: [], calendarDays: [], urgencyMetrics: [], unscheduledBlocks: 0, capacityAlert: null, criticalAlerts: [] };
   }
 
   const urgencyMetrics = appState.subjects.map(subj => {
@@ -2860,6 +2860,19 @@ function generateUnifiedPlan(overrideParams = null) {
   appState.subjects.forEach(s => (s.excludedDates || []).forEach(e => globalExcluded.add(e.date)));
   (appState.missedDays || []).forEach(m => globalExcluded.add(m.date));
 
+  // Corte duro pre-examen: ningún bloque de estudio/repaso se programa la
+  // víspera ni el día del examen ni después. Con examen el 8 ene, el último
+  // día útil es el 6 ene (7 descanso, 8 examen). Antes, el horizonte del
+  // calendario se extendía más allá del examen y el bucle de empuje extra
+  // colocaba bloques de Diritto después del 8 ene sin comprobar la fecha.
+  const studyDeadlineExclusive = {};
+  urgencyMetrics.forEach(m => { studyDeadlineExclusive[m.subjectId] = addDays(m.examDate, -1); });
+  const isPastStudyCutoff = (subjectId, dateISO) =>
+    dateISO >= (studyDeadlineExclusive[subjectId] || '9999-12-31');
+  const earliestCutoff = urgencyMetrics.reduce(
+    (min, m) => studyDeadlineExclusive[m.subjectId] < min ? studyDeadlineExclusive[m.subjectId] : min,
+    '9999-12-31');
+
   appState.subjects.forEach(subj => {
     const metric = urgencyMetrics.find(m => m.subjectId === subj.id);
     const examDate = metric.examDate;
@@ -2918,7 +2931,7 @@ function generateUnifiedPlan(overrideParams = null) {
           if (topic.reviewHistory && topic.reviewHistory.includes(revNum)) return;
           let targetDate = addDays(baseDate, offset);
           if (targetDate < today) targetDate = today;
-          if (targetDate < examDate) {
+          if (targetDate < addDays(examDate, -1)) {
             spacedReviews.push({
               taskId: `${topic.id}_rev_${revNum}`,
               subjectId: subj.id,
@@ -2950,6 +2963,7 @@ function generateUnifiedPlan(overrideParams = null) {
 
   const calendarDays = [];
   const p1Cursor = [...phase1Queue];
+  const overflowPool = []; // bloques que ya no caben antes del corte pre-examen
   const revPool = [...spacedReviews];
   const optionalTasks = [];
   const dailyCapOverride = overrideParams?.extraDailyMinutes || 0;
@@ -3076,7 +3090,7 @@ function generateUnifiedPlan(overrideParams = null) {
       }
 
       if (isSunday) {
-        const dueRevs = revPool.filter(r => r.targetDate <= dateISO);
+        const dueRevs = revPool.filter(r => r.targetDate <= dateISO && !isPastStudyCutoff(r.subjectId, dateISO));
         let sundayCount = 0;
         for (const r of dueRevs) {
           if (sundayCount >= 2) break;
@@ -3108,7 +3122,7 @@ function generateUnifiedPlan(overrideParams = null) {
         const subjectsByDensity = [...urgencyMetrics].sort((a, b) => b.rawDensity - a.rawDensity);
         const minTasks = [];
         subjectsByDensity.slice(1).forEach((metric, secIdx) => {
-          if (dateISO >= metric.examDate) return;
+          if (isPastStudyCutoff(metric.subjectId, dateISO)) return;
           const subj = appState.subjects.find(x => x.id === metric.subjectId);
           if (!subj || !subj.topics || subj.topics.length === 0) return;
           // Si hoy ya registró >=30 min de esta materia, el mínimo ya está cumplido
@@ -3173,7 +3187,18 @@ function generateUnifiedPlan(overrideParams = null) {
         // Se coloca primero UN bloque principal, luego el mínimo anclado al
         // final de la última franja (para no fragmentarla), y después el resto
         // de la cola principal. Así aparecen ambas materias cada día.
-        const p1LimitMins = Math.min(balancedTargetMins, mainBudgetMins);
+        // Compresión necesaria: si al ritmo "equilibrado" la cola no termina
+        // antes del corte pre-examen, se sube la carga diaria hasta lo que
+        // haga falta (sin pasar la capacidad del día ni la reserva del mínimo).
+        const pendingMainMins = p1Cursor.reduce((a, t) => a + t.estMinutes, 0);
+        let remainingStudyDays = 0;
+        for (let d = dateISO; d < earliestCutoff; d = addDays(d, 1)) {
+          if (parseISO(d).getDay() !== 0 && !globalExcluded.has(d)) remainingStudyDays++;
+        }
+        const requiredDailyMain = remainingStudyDays > 0
+          ? Math.ceil(pendingMainMins / remainingStudyDays)
+          : pendingMainMins;
+        const p1LimitMins = Math.min(mainBudgetMins, Math.max(balancedTargetMins, requiredDailyMain));
         let placedMainCount = 0;
         let mainUsedMins = 0;
         const placeMainBlocks = (onlyFirst = false) => {
@@ -3184,9 +3209,8 @@ function generateUnifiedPlan(overrideParams = null) {
               skippedTodayPool.push(p1Cursor.shift());
               continue;
             }
-            const subjMetric = urgencyMetrics.find(m => m.subjectId === nextP1.subjectId);
-            if (subjMetric && dateISO >= subjMetric.examDate) {
-              p1Cursor.shift();
+            if (isPastStudyCutoff(nextP1.subjectId, dateISO)) {
+              overflowPool.push(p1Cursor.shift());
               continue;
             }
             const allocCap = mainBudgetMins - mainUsedMins;
@@ -3250,7 +3274,7 @@ function generateUnifiedPlan(overrideParams = null) {
         placeMainBlocks(false);
 
         // 4) Repasos espaciados vencidos, si aún queda hueco.
-        const dueRevs = revPool.filter(r => r.targetDate <= dateISO && !deferredTodaySet.has(r.taskId));
+        const dueRevs = revPool.filter(r => r.targetDate <= dateISO && !deferredTodaySet.has(r.taskId) && !isPastStudyCutoff(r.subjectId, dateISO));
         for (const r of dueRevs) {
           if (tryPlaceTask(r, true)) {
             const idx = revPool.findIndex(x => x.taskId === r.taskId);
@@ -3265,6 +3289,10 @@ function generateUnifiedPlan(overrideParams = null) {
           const nextP1 = p1Cursor[0];
           if (deferredTodaySet.has(nextP1.taskId)) {
             skippedTodayPool.push(p1Cursor.shift());
+            continue;
+          }
+          if (isPastStudyCutoff(nextP1.subjectId, dateISO)) {
+            overflowPool.push(p1Cursor.shift());
             continue;
           }
           if (tryPlaceTask(nextP1, false)) {
@@ -3320,12 +3348,33 @@ function generateUnifiedPlan(overrideParams = null) {
     });
   });
 
+  // Si aun comprimiendo al máximo de la capacidad configurada quedan bloques
+  // sin caber antes del corte, se avisa con el extra diario necesario en vez
+  // de empujarlos después del examen en silencio.
+  const unscheduledTasks = [...p1Cursor, ...overflowPool];
+  let capacityAlert = null;
+  if (unscheduledTasks.length > 0) {
+    const pendingMinutes = unscheduledTasks.reduce((a, t) => a + t.estMinutes, 0);
+    let studyDaysLeft = 0;
+    for (let d = today; d < earliestCutoff; d = addDays(d, 1)) {
+      if (parseISO(d).getDay() !== 0 && !globalExcluded.has(d)) studyDaysLeft++;
+    }
+    capacityAlert = {
+      unscheduledBlocks: unscheduledTasks.length,
+      pendingMinutes,
+      studyDaysLeft,
+      extraMinutesPerDay: studyDaysLeft > 0 ? Math.ceil(pendingMinutes / studyDaysLeft) : pendingMinutes,
+      lastUsefulDate: addDays(earliestCutoff, -1)
+    };
+  }
+
   return {
     todayTasks: todayDay.tasks,
     optionalTasks,
     calendarDays,
     urgencyMetrics,
-    unscheduledBlocks: p1Cursor.length,
+    unscheduledBlocks: unscheduledTasks.length,
+    capacityAlert,
     criticalAlerts
   };
 }
@@ -3497,6 +3546,13 @@ function renderGlobalDashboard(plan) {
       </div>
     </div>
 
+    ${plan.capacityAlert ? `
+    <div style="margin:0.75rem 0; padding:0.85rem 1rem; border-radius:12px; background:rgba(248,113,113,0.14); border:1px solid rgba(248,113,113,0.55); color:var(--text-primary); font-size:0.92rem; line-height:1.45;">
+      ⚠️ <strong>El plan no cabe antes del examen.</strong>
+      Quedan ${plan.capacityAlert.unscheduledBlocks} bloque(s) (${plan.capacityAlert.pendingMinutes} min) que no caben hasta el ${plan.capacityAlert.lastUsefulDate} con tu capacidad actual.
+      Necesitas unos <strong>+${plan.capacityAlert.extraMinutesPerDay} min/día</strong> extra durante los ${plan.capacityAlert.studyDaysLeft} días útiles que quedan, o ampliar tu rutina.
+    </div>` : ''}
+
     <!-- 2. PANEL PLEGABLE DE MÉTRICAS (4 KPIs + DISTRIBUCIÓN HÍBRIDA) — PLEGADO POR DEFECTO -->
     <div class="dash-collapsible-panel ${metricsOpen ? 'open' : ''}" id="dash-metrics-panel">
       <div class="kpi-grid" style="margin-bottom:0;">
@@ -3521,7 +3577,7 @@ function renderGlobalDashboard(plan) {
         <div class="kpi-card">
           <div class="kpi-label">Buffer de Cobertura</div>
           <div class="kpi-value">${plan.unscheduledBlocks === 0 ? '100% Cubierto' : `-${plan.unscheduledBlocks} blq`}</div>
-          <div class="kpi-sub">${plan.unscheduledBlocks === 0 ? 'Llegas a tiempo a todos los exámenes' : 'Ajusta tu rutina o usa What-If'}</div>
+          <div class="kpi-sub">${plan.unscheduledBlocks === 0 ? 'Llegas a tiempo a todos los exámenes' : (plan.capacityAlert ? `Necesitas +${plan.capacityAlert.extraMinutesPerDay} min/día hasta el ${plan.capacityAlert.lastUsefulDate}` : 'Ajusta tu rutina o usa What-If')}</div>
         </div>
       </div>
 
