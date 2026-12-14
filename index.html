@@ -3009,12 +3009,15 @@ function generateUnifiedPlan(overrideParams = null) {
         }
       }
 
-      const tryPlaceTask = (task, preferAfternoon = false) => {
+      const tryPlaceTask = (task, preferAfternoon = false, maxAlloc = Infinity) => {
         const duration = task.estMinutes;
         const orderedSlots = preferAfternoon ? [...slotCursors].reverse() : slotCursors;
+        // Hueco mínimo para colocar: 40 min (o el bloque entero si es menor);
+        // si el tope maxAlloc es menor, se permite un bloque parcial de ese tamaño.
+        const requiredGap = Math.min(duration, 40, maxAlloc);
         for (const sc of orderedSlots) {
-          if (sc.endMin - sc.currentMin >= Math.min(duration, 40)) {
-            const actualDur = Math.min(duration, sc.endMin - sc.currentMin);
+          if (sc.endMin - sc.currentMin >= requiredGap) {
+            const actualDur = Math.min(duration, sc.endMin - sc.currentMin, maxAlloc);
             const startStr = minutesToTime(sc.currentMin);
             const endStr = minutesToTime(sc.currentMin + actualDur);
             sc.currentMin += actualDur;
@@ -3095,11 +3098,17 @@ function generateUnifiedPlan(overrideParams = null) {
         // sin esto, la materia con más bloques pendientes llena todo el calendario
         // y la de repaso (p. ej. Analisi) nunca aparece. La materia principal ya
         // supera el mínimo con la cola por urgencia, así que no se le añade extra.
+        // OJO: el mínimo NO se coloca primero. Si se coloca antes que la cola
+        // principal, fragmenta las franjas y deja huecos <40 min donde los bloques
+        // de la materia principal (que exigen hueco >=40) ya no caben, y esa
+        // materia desaparece del plan. En su lugar: se construyen las tareas del
+        // mínimo, se reserva su capacidad, se coloca primero la cola principal
+        // sin comerse la reserva, y el mínimo se coloca después en lo que queda.
         const MIN_DAILY_MINS = 30;
         const subjectsByDensity = [...urgencyMetrics].sort((a, b) => b.rawDensity - a.rawDensity);
+        const minTasks = [];
         subjectsByDensity.slice(1).forEach((metric, secIdx) => {
           if (dateISO >= metric.examDate) return;
-          if (usedMinutes + MIN_DAILY_MINS > maxMinutesToday) return;
           const subj = appState.subjects.find(x => x.id === metric.subjectId);
           if (!subj || !subj.topics || subj.topics.length === 0) return;
           // Si hoy ya registró >=30 min de esta materia, el mínimo ya está cumplido
@@ -3131,31 +3140,116 @@ function generateUnifiedPlan(overrideParams = null) {
             currentMastery: topic.currentMastery,
             urgencyScore: 0,
             isDailyMinimum: true,
-            estMinutes: MIN_DAILY_MINS
+            estMinutes: MIN_DAILY_MINS,
+            // Sin esto la tarjeta de misión sugiere el formato por dificultad
+            // (90 min si es Media) en vez de los 30 min reales del mínimo.
+            sessionOverride: { scope: 'next_block', mode: '2-tramos', totalMinutes: MIN_DAILY_MINS }
           };
           if (deferredTodaySet.has(minTask.taskId)) return;
-          tryPlaceTask(minTask, true);
+          minTasks.push(minTask);
         });
 
-        const p1LimitMins = balancedTargetMins;
-        while (p1Cursor.length > 0 && usedMinutes < p1LimitMins) {
-          const nextP1 = p1Cursor[0];
-          if (deferredTodaySet.has(nextP1.taskId)) {
-            skippedTodayPool.push(p1Cursor.shift());
-            continue;
-          }
-          const subjMetric = urgencyMetrics.find(m => m.subjectId === nextP1.subjectId);
-          if (subjMetric && dateISO >= subjMetric.examDate) {
-            p1Cursor.shift();
-            continue;
-          }
-          if (tryPlaceTask(nextP1, false)) {
-            p1Cursor.shift();
-          } else {
-            break;
+        // Reserva de capacidad para el mínimo, dejando al menos 30 min a la
+        // cola principal si el día da para ambas cosas.
+        let reserveMins = minTasks.length * MIN_DAILY_MINS;
+        if (maxMinutesToday - reserveMins < 30) {
+          reserveMins = Math.max(0, maxMinutesToday - 30);
+        }
+        const mainBudgetMins = Math.max(0, maxMinutesToday - reserveMins);
+
+        // Garantizar que la materia principal aparezca hoy: su primer bloque
+        // pendiente va al frente de la cola (tras un override manual si lo hay).
+        const primarySubjectId = subjectsByDensity[0]?.subjectId;
+        if (primarySubjectId && p1Cursor.length > 0) {
+          const firstPrimaryIdx = p1Cursor.findIndex(x => x.subjectId === primarySubjectId);
+          if (firstPrimaryIdx > 0) {
+            const [firstPrimary] = p1Cursor.splice(firstPrimaryIdx, 1);
+            const insertAt = p1Cursor[0]?.isManualOverride ? 1 : 0;
+            p1Cursor.splice(insertAt, 0, firstPrimary);
           }
         }
 
+        // 1) Cola principal por urgencia, sin comerse la reserva del mínimo.
+        // Se coloca primero UN bloque principal, luego el mínimo anclado al
+        // final de la última franja (para no fragmentarla), y después el resto
+        // de la cola principal. Así aparecen ambas materias cada día.
+        const p1LimitMins = Math.min(balancedTargetMins, mainBudgetMins);
+        let placedMainCount = 0;
+        let mainUsedMins = 0;
+        const placeMainBlocks = (onlyFirst = false) => {
+          while (p1Cursor.length > 0 && mainUsedMins < p1LimitMins) {
+            if (onlyFirst && placedMainCount >= 1) break;
+            const nextP1 = p1Cursor[0];
+            if (deferredTodaySet.has(nextP1.taskId)) {
+              skippedTodayPool.push(p1Cursor.shift());
+              continue;
+            }
+            const subjMetric = urgencyMetrics.find(m => m.subjectId === nextP1.subjectId);
+            if (subjMetric && dateISO >= subjMetric.examDate) {
+              p1Cursor.shift();
+              continue;
+            }
+            const allocCap = mainBudgetMins - mainUsedMins;
+            // No partir un bloque más en un resto diminuto si ya hay uno colocado.
+            if (placedMainCount > 0 && allocCap < 25) break;
+            const usedBefore = usedMinutes;
+            let placed = tryPlaceTask(nextP1, false, allocCap);
+            if (!placed) {
+              // Huecos fragmentados: colocar un bloque parcial en el mayor hueco.
+              const largestGap = Math.max(0, ...slotCursors.map(sc => sc.endMin - sc.currentMin));
+              if (largestGap >= 25 && allocCap >= 25) {
+                placed = tryPlaceTask(nextP1, false, Math.min(allocCap, largestGap));
+              }
+            }
+            if (!placed) break;
+            p1Cursor.shift();
+            placedMainCount++;
+            mainUsedMins += usedMinutes - usedBefore;
+          }
+        };
+        placeMainBlocks(true);
+
+        // 2) Mínimo diario de cada materia secundaria, anclado al final de la
+        // última franja con hueco suficiente para no fragmentar las franjas.
+        // Si ningún hueco llega a 30 min, se parte entre los huecos que queden
+        // para que el repaso aparezca igualmente.
+        const placeMinAtEnd = (minTask, partMins, taskId) => {
+          const ordered = [...slotCursors].reverse();
+          const sc = ordered.find(x => x.endMin - x.currentMin >= partMins);
+          if (!sc) return false;
+          const startMin = sc.endMin - partMins;
+          assignedTasks.push({
+            ...minTask,
+            taskId,
+            estMinutes: partMins,
+            sessionOverride: { scope: 'next_block', mode: '2-tramos', totalMinutes: partMins },
+            assignedDate: dateISO,
+            assignedSlot: `${minutesToTime(startMin)} - ${minutesToTime(sc.endMin)}`,
+            slotLabel: sc.label,
+            allocatedMinutes: partMins
+          });
+          sc.endMin = startMin;
+          usedMinutes += partMins;
+          return true;
+        };
+        minTasks.forEach(minTask => {
+          if (placeMinAtEnd(minTask, MIN_DAILY_MINS, minTask.taskId)) return;
+          let remaining = MIN_DAILY_MINS;
+          let partNum = 1;
+          while (remaining > 0) {
+            const largestGap = Math.max(0, ...slotCursors.map(sc => sc.endMin - sc.currentMin));
+            if (largestGap < 10) break;
+            const partMins = Math.min(remaining, largestGap);
+            if (!placeMinAtEnd(minTask, partMins, `${minTask.taskId}_p${partNum}`)) break;
+            remaining -= partMins;
+            partNum++;
+          }
+        });
+
+        // 3) Resto de la cola principal hasta su objetivo, respetando la reserva.
+        placeMainBlocks(false);
+
+        // 4) Repasos espaciados vencidos, si aún queda hueco.
         const dueRevs = revPool.filter(r => r.targetDate <= dateISO && !deferredTodaySet.has(r.taskId));
         for (const r of dueRevs) {
           if (tryPlaceTask(r, true)) {
@@ -3179,6 +3273,11 @@ function generateUnifiedPlan(overrideParams = null) {
             break;
           }
         }
+
+        // Mostrar las misiones del día en orden cronológico.
+        assignedTasks.sort((a, b) =>
+          timeToMinutes((a.assignedSlot || '00:00').split('-')[0].trim()) -
+          timeToMinutes((b.assignedSlot || '00:00').split('-')[0].trim()));
 
         // Devolver las misiones pospuestas hoy al frente de la cola para que se reacomoden desde mañana
         if (skippedTodayPool.length > 0) {
